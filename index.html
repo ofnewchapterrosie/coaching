@@ -1062,6 +1062,26 @@ T.weekCompare = (ck, today, rate, sw) => {
 T.slope = (ck, today, days) => { const pts = ck.filter(c => c.weight_kg != null && c.checkin_date > T.add(today, -days)).map(c => ({ x: T.diff(c.checkin_date, today), y: +c.weight_kg }));
   if (pts.length < 2) return { n: pts.length, perWeek: 0 }; const mx = T.mean(pts.map(p => p.x)), my = T.mean(pts.map(p => p.y)), sxx = pts.reduce((s, p) => s + (p.x - mx) ** 2, 0);
   return { n: pts.length, perWeek: sxx ? pts.reduce((s, p) => s + (p.x - mx) * (p.y - my), 0) / sxx * 7 : 0 }; };
+/* Diät-Bilanz: je 7 Tage ab Diätstart Ø-Gewicht, Änderung zur Vorwoche und Defizit (Garmin-Verbrauch minus gegessene kcal) */
+T.dietWeeks = (ck, nl, start, today) => {
+  const eat = {}, byD = {};
+  (nl || []).forEach(n => { if (n.calories_kcal) eat[n.log_date] = +n.calories_kcal; });
+  (ck || []).forEach(c => { byD[c.checkin_date] = c; });
+  const weeks = [];
+  for (let s = start, i = 1; s <= today; s = T.add(s, 7), i++) {
+    const e = T.add(s, 6), days = [0, 1, 2, 3, 4, 5, 6].map(k => T.add(s, k)).filter(d => d <= today);
+    const ws = days.map(d => byD[d] && byD[d].weight_kg != null ? +byD[d].weight_kg : null).filter(v => v != null);
+    let sum = 0, n = 0;
+    days.forEach(d => { const c = byD[d]; if (d < today && eat[d] && c && c.burned_kcal >= 2000) { sum += c.burned_kcal - eat[d]; n++; } });   // unter 2000 kcal Verbrauch: Uhr nicht getragen
+    weeks.push({ i, from: s, to: e, running: e >= today, w: ws.length >= 2 ? T.mean(ws) : null, nw: ws.length, n, def: n >= 3 ? sum / n * 7 : null });
+  }
+  weeks.forEach((w, k) => { const p = weeks[k - 1]; w.dw = p && p.w != null && w.w != null ? w.w - p.w : null; });
+  const done = weeks.filter(w => !w.running && w.def != null), first = done[0], last = done[done.length - 1], base = first && weeks[first.i - 2];
+  let tot = null;                                                  // Summe über die Wochen von der ersten bis zur letzten mit Essens-Einträgen; Lücken mit dem Schnitt der anderen Wochen gefüllt
+  if (first && last && base && base.w != null && last.w != null) { const span = last.i - first.i + 1, avg = T.mean(done.map(w => w.def)), kcal = avg * span, real = base.w - last.w; tot = { weeks: done.length, span, avg, kcal, real, exp: kcal / 7700, per1000: kcal > 0 ? real / kcal * 1000 : null, from: base.from, to: last.to }; }
+  return { weeks, tot };
+};
+
 /* einmal pro Woche: zu schnell → +150 kcal, Stillstand → −100 kcal (höchstens −300 insgesamt) */
 T.cutAdjust = (ck, today, rate, adj, lastDate, sw) => {
   if (lastDate && T.diff(today, lastDate) < 7) return null;
@@ -1289,13 +1309,13 @@ async function loadAll() {
   const t = S.today = T.iso(new Date());
   try {
     const [ck, plan, wo, goals, prs, nplan, nlog, profile] = await Promise.all([
-      q('daily_checkin', `select=checkin_date,hrv_ms,resting_hr,sleep_hours,weight_kg,body_fat_pct,muscle_mass_kg,water_pct,energy,achilles,notes,our_readiness,off_reason,sleep_score,deep_sleep_min,rem_sleep_min,light_sleep_min,awake_min,body_battery,sleep_start,sleep_end,garmin_at&checkin_date=gte.${T.add(t, -200)}&order=checkin_date.asc`),
+      q('daily_checkin', `select=checkin_date,hrv_ms,resting_hr,sleep_hours,weight_kg,body_fat_pct,muscle_mass_kg,water_pct,energy,achilles,notes,our_readiness,off_reason,sleep_score,deep_sleep_min,rem_sleep_min,light_sleep_min,awake_min,body_battery,sleep_start,sleep_end,garmin_at,burned_kcal&checkin_date=gte.${T.add(t, -200)}&order=checkin_date.asc`),
       q('adaptive_plan', `select=*&plan_date=gte.${T.add(t, -70)}&order=plan_date.asc`),
       q('workouts', `select=id,workout_date,sport,name,duration_min,distance_km,avg_hr,max_hr,avg_watts,tss,strava_id,laps,calories,perceived_effort,achilles_after,exercises&workout_date=gte.${T.add(t, -420)}&order=workout_date.asc`),
       q('athlete_goals', 'select=*&order=target_date.asc.nullslast'),
       q('personal_records', 'select=*'),
       q('nutrition_plan', 'select=*'),
-      q('nutrition_log', `select=log_date,calories_kcal,protein_g,carbs_g&log_date=gte.${T.add(t, -60)}&order=log_date.asc`),
+      q('nutrition_log', `select=log_date,calories_kcal,protein_g,carbs_g&log_date=gte.${T.add(t, -200)}&order=log_date.asc`),
       q('athlete_profile', 'select=*&limit=1')
     ]);
     Object.assign(S, { ck, plan, wo, goals, prs, nplan, nlog, profile: profile[0] || {}, offline: false, stamp: Date.now() });
@@ -1316,7 +1336,7 @@ async function garminPull(loud) {
     const r = await fetch(`${CFG.url}/functions/v1/garmin-sync`, { method: 'POST', headers: hdr({ 'Content-Type': 'application/json' }), body: '{}' }), j = await r.json();
     S.gState = j.ok ? j.status : 'error';
     if (j.ok && (j.status === 'synced' || j.status === 'done')) {
-      const fresh = await q('daily_checkin', `select=checkin_date,hrv_ms,resting_hr,sleep_hours,weight_kg,body_fat_pct,muscle_mass_kg,water_pct,energy,achilles,notes,our_readiness,off_reason,sleep_score,deep_sleep_min,rem_sleep_min,light_sleep_min,awake_min,body_battery,sleep_start,sleep_end,garmin_at&checkin_date=gte.${T.add(S.today, -3)}&order=checkin_date.asc`);
+      const fresh = await q('daily_checkin', `select=checkin_date,hrv_ms,resting_hr,sleep_hours,weight_kg,body_fat_pct,muscle_mass_kg,water_pct,energy,achilles,notes,our_readiness,off_reason,sleep_score,deep_sleep_min,rem_sleep_min,light_sleep_min,awake_min,body_battery,sleep_start,sleep_end,garmin_at,burned_kcal&checkin_date=gte.${T.add(S.today, -3)}&order=checkin_date.asc`);
       S.ck = S.ck.filter(c => c.checkin_date < T.add(S.today, -3)).concat(fresh); derive(); renderAll();
       if (loud) toast(S.ci ? 'Garmin-Werte sind da' : 'Garmin hat für heute noch nichts');
     } else if (loud) toast(j.ok ? (j.status === 'waiting' ? 'Garmin hat die Nacht noch nicht. Uhr synchronisieren und noch einmal versuchen.' : 'Gerade erst gefragt, gleich noch einmal.') : 'Garmin-Abruf fehlgeschlagen: ' + (j.error || ''));
@@ -1360,6 +1380,28 @@ function derive() {
   S.audit = T.audit({ ck: S.ck || [], wo: S.wo || [], plan: S.plan || [], today: t, cal: S.cal, rate: fc.rate, rateDate: (S.pr.cut_rate || {}).achieved_date, logs: (S.nlog || []).filter(n => n.log_date >= T.add(t, -28) && n.calories_kcal).length });
   if (!S.week) S.week = T.monday(t);
 }
+/* Paces im Plan nachführen: Weicht vdot_current vom Referenzwert plan_vdot ab, werden alle künftigen Schwellen- und Intervall-Paces um die Differenz verschoben (max. 3 % je Schritt, Rest beim nächsten Test). So bleibt die geplante Steigerung erhalten. */
+const shiftPaces = (txt, d) => (txt || '').replace(/(@\s*)(\d{1,2}):(\d\d)(?:\s*–\s*(\d{1,2}):(\d\d))?/g, (m, at, m1, s1, m2, s2) => {
+  const f = (mm, ss) => T.mmss(Math.round((+mm * 60 + +ss + d) / 5) * 5);
+  return at + f(m1, s1) + (m2 !== undefined ? '–' + f(m2, s2) : ''); });
+async function recalPaces() {
+  const v = vdotNow(); if (!v) return false;
+  const base = S.pr.plan_vdot;
+  if (!base) { await prSet('plan_vdot', +v.value, 'VDOT', 'Referenz: auf diesen VDOT sind die Paces im Plan geeicht.'); return false; }
+  const a = +base.value, b = +v.value; if (!(a > 20) || Math.abs(b - a) < 0.3) return false;
+  const pa = T.paces(a), pb = T.paces(b), dT = pb.threshold - pa.threshold, dI = pb.interval - pa.interval;
+  const f = Math.min(1, (0.03 * pa.threshold) / Math.max(1, Math.abs(dT)));
+  const rows = (S.plan || []).filter(p => p.plan_date > S.today && p.status !== 'done' && !p.result && /Schwelle|Intervalle/.test(p.main_text || ''));
+  let n = 0;
+  for (const p of rows) {
+    const d = (/Schwelle/.test(p.main_text) ? dT : dI) * f, mt = shiftPaces(p.main_text, d), dt = shiftPaces(p.detail_text, d);
+    if (mt === p.main_text && dt === p.detail_text) continue;
+    if (await patch('adaptive_plan', `plan_date=eq.${p.plan_date}`, { main_text: mt, detail_text: dt })) { p.main_text = mt; p.detail_text = dt; n++; }
+  }
+  await prSet('plan_vdot', Math.round((a + (b - a) * f) * 10) / 10, 'VDOT', `Paces zuletzt geeicht ${S.today} (Ziel-VDOT ${N(b)}${f < 1 ? ', Rest beim nächsten Test' : ''}).`);
+  if (n) toast(`Paces geeicht: VDOT ${N(a)} → ${N(b)}, ${n} Einheiten angepasst`);
+  return n > 0;
+}
 /* Runden auswerten: Geschafftes automatisch eintragen, Testläufe in die Prognose übernehmen */
 async function autoSync() {
   let changed = false;
@@ -1367,15 +1409,26 @@ async function autoSync() {
     const p = rowOn(d); if (!p || p.result || !ev.ok) continue;
     if (await patch('adaptive_plan', `plan_date=eq.${d}`, { result: 'ok', status: 'done' })) { p.result = 'ok'; changed = true; }
   }
-  const tests = S.wo.filter(w => { if (T.wKind(w) !== 'run') return false; const p = rowOn(w.workout_date), c = T.classify(p); if (c.kind !== 'run' || !c.test) return false;
-    const m = p.main_text.match(/(\d+(?:,\d+)?)\s*km/), km = m ? parseFloat(m[1].replace(',', '.')) : 0; return km >= 2.9 && Math.abs(w.distance_km - km) / km <= 0.12; });
-  const vdOf = x => T.vdot(+x.distance_km, x.duration_min * 60), w = tests.slice().sort((a, b) => vdOf(a) - vdOf(b))[tests.length - 1], cur = S.pr.vdot_current;
-  if (w && (!cur || !cur.achieved_date || cur.achieved_date < w.workout_date)) {
-    const L = Array.isArray(w.laps) && w.laps.length ? w.laps : null, km = L ? L.reduce((s, l) => s + l.d, 0) / 1000 : +w.distance_km, sec = L ? L.reduce((s, l) => s + l.t, 0) : w.duration_min * 60;
-    const vd = Math.round(T.vdot(km, sec) * 10) / 10;
-    if (vd > 20 && vd < 85) { const rec = { metric: 'vdot_current', value: vd, unit: 'VDOT', achieved_date: w.workout_date, source: 'Takt', confidence: 'calculated', notes: `Testlauf ${N(km, 2)} km in ${T.mmss(sec)} (aus Strava).` };
-      if (await upsert('personal_records', rec, 'metric')) { S.prs = S.prs.filter(x => x.metric !== 'vdot_current').concat(rec); changed = true; } }
+  /* Testwert: geplante Tests plus benannte Rennen/Tests. Je Tag zählt der Lauf mit dem höchsten VDOT (Aufwärmlauf fällt so heraus). */
+  const cur = S.pr.vdot_current, curDate = (cur && cur.achieved_date) || '';
+  const vOfW = w => { const L = Array.isArray(w.laps) && w.laps.length ? w.laps : null, km = L ? L.reduce((s, l) => s + l.d, 0) / 1000 : +w.distance_km, sec = L ? L.reduce((s, l) => s + l.t, 0) : w.duration_min * 60;
+    return { w, km, sec, vd: Math.round(T.vdot(km, sec) * 10) / 10 }; };
+  const planned = S.wo.filter(w => { if (T.wKind(w) !== 'run') return false; const p = rowOn(w.workout_date), c = T.classify(p); if (c.kind !== 'run' || !c.test) return false;
+    const m = p.main_text.match(/(\d+(?:,\d+)?)\s*km/), km = m ? parseFloat(m[1].replace(',', '.')) : 0; return km >= 2.9 && Math.abs(w.distance_km - km) / km <= 0.12; }).map(vOfW);
+  const named = S.wo.filter(w => T.wKind(w) === 'run' && /testlauf|wettkampf|rennen|race|parkrun/i.test(w.name || '') && +w.distance_km >= 2.9 && +w.distance_km <= 10.6).map(vOfW).filter(c => !cur || c.vd > +cur.value);
+  const cands = planned.concat(named).filter(c => c.vd > 20 && c.vd < 85 && c.w.workout_date > curDate);
+  const best = cands.sort((a, b) => a.vd - b.vd)[cands.length - 1];
+  let skip = ''; try { skip = localStorage.getItem('takt_test_skip') || ''; } catch (e) {}
+  if (best && skip !== String(best.w.id || best.w.strava_id)) {
+    const w = best.w, km = best.km, sec = best.sec, vd = best.vd;
+    // Plausibilitätscheck: große Sprünge nicht still übernehmen
+    let ok = true;
+    if (cur && Math.abs(vd / +cur.value - 1) > 0.05) ok = confirm(`Testlauf vom ${T.dayY(w.workout_date)}: ${N(km, 2)} km in ${T.mmss(sec)} ergibt VDOT ${N(vd)} (bisher ${N(+cur.value)}). Übernehmen?`);
+    if (!ok) { try { localStorage.setItem('takt_test_skip', String(w.id || w.strava_id)); } catch (e) {} }
+    else { const rec = { metric: 'vdot_current', value: vd, unit: 'VDOT', achieved_date: w.workout_date, source: 'Takt', confidence: 'calculated', notes: `Testlauf ${N(km, 2)} km in ${T.mmss(sec)} (aus Strava).` };
+      if (await upsert('personal_records', rec, 'metric')) { S.prs = S.prs.filter(x => x.metric !== 'vdot_current').concat(rec); S.pr.vdot_current = rec; changed = true; } }
   }
+  if (await recalPaces()) changed = true;
   if (await autoCut()) changed = true;
   return changed;
 }
@@ -1811,7 +1864,9 @@ function renderPlan() {
       <button class="btn full" onclick="openCycle()">Neuen Zyklus berechnen</button></div>`;
 }
 /* ---------- Plan aus einem Ziel ---------- */
-const genCfgSaved = () => { try { return JSON.parse(localStorage.getItem('takt_plan_cfg') || 'null'); } catch (e) { return null; } };
+const genCfgSaved = () => { try { const r = S.pr && S.pr.plan_cfg; if (r && r.notes) return JSON.parse(r.notes); return JSON.parse(localStorage.getItem('takt_plan_cfg') || 'null'); } catch (e) { return null; } };
+const genCfgSave = async cfg => { try { localStorage.setItem('takt_plan_cfg', JSON.stringify(cfg)); } catch (e) {} await prSet('plan_cfg', 1, 'cfg', JSON.stringify(cfg)); };
+const genCfgClear = async () => { try { localStorage.removeItem('takt_plan_cfg'); } catch (e) {} if (await write('DELETE', 'personal_records', 'metric=eq.plan_cfg', {})) { S.prs = S.prs.filter(x => x.metric !== 'plan_cfg'); delete S.pr.plan_cfg; } };
 function genCtx() {
   const v = vdotNow(), runs = S.wo.filter(w => T.wKind(w) === 'run' && w.workout_date > T.add(S.today, -28)), wt = T.weight(S.ck, S.today), wg = weightGoal();
   return { today: S.today, vdot: v ? +v.value : null, weekKm: runs.reduce((s, w) => s + (+w.distance_km || 0), 0) / 4, longKm: Math.max(0, ...runs.map(w => +w.distance_km || 0)),
@@ -1856,7 +1911,7 @@ async function createPlan(btn) {
   const label = `${T.DIST[S.g.km].name} am ${T.dayY(S.g.date)}`;
   if (!await insert('plan_backup', { label: 'Vor: ' + label, cfg: S.g, rows: old })) { btn.disabled = false; return toast('Die Sicherung des alten Plans ist fehlgeschlagen. Es wurde nichts geändert.'); }
   if (!saved(await upsert('adaptive_plan', p.rows, 'plan_date'))) { btn.disabled = false; return; }
-  const v = vdotNow(); localStorage.setItem('takt_plan_cfg', JSON.stringify({ ...S.g, vdotDate: (v && v.achieved_date) || S.today }));
+  const v = vdotNow(); await genCfgSave({ ...S.g, vdotDate: (v && v.achieved_date) || S.today }); if (v) await prSet('plan_vdot', +v.value, 'VDOT', 'Referenz: Plan neu erzeugt ' + S.today + '.');
   closeSheet(); S.week = p.from; toast(`Plan steht: ${label}`); await loadAll(); go('plan');
 }
 async function restorePlan() {
@@ -1865,7 +1920,7 @@ async function restorePlan() {
   if (!b || !b.rows || !b.rows.length) return toast('Die Sicherung ist leer.');
   const keys = ['plan_date', 'main_text', 'detail_text', 'duration_min', 'sport_types', 'hf_target_lo', 'hf_target_hi', 'coaching_rationale', 'status', 'result', 'is_adjusted', 'adjustment_reason', 'original_plan', 'week_number'];
   if (!saved(await upsert('adaptive_plan', b.rows.map(r => Object.fromEntries(keys.map(k => [k, r[k] ?? null]))), 'plan_date'))) return;
-  await write('DELETE', 'plan_backup', `id=eq.${S.backup.id}`, {}); localStorage.removeItem('takt_plan_cfg');
+  await write('DELETE', 'plan_backup', `id=eq.${S.backup.id}`, {}); await genCfgClear();
   toast('Vorheriger Plan ist zurück'); loadAll();
 }
 function retestCard() {
@@ -1874,7 +1929,7 @@ function retestCard() {
   return `<div class="card"><h2>Neuer Testwert</h2><p class="sm" style="color:var(--ink2);margin-bottom:12px">VDOT ${N(v.value)} vom ${T.dayY(v.achieved_date)}. Die Paces im Plan stammen noch vom Wert davor.</p>
     <div class="row"><button class="btn pri" onclick="openGen(genCfgSaved())">Paces neu eichen</button><button class="btn" onclick="skipRetest('${v.achieved_date}')">So lassen</button></div></div>`;
 }
-function skipRetest(d) { const c = genCfgSaved(); if (c) localStorage.setItem('takt_plan_cfg', JSON.stringify({ ...c, vdotDate: d })); renderHeute(); }
+async function skipRetest(d) { const c = genCfgSaved(); if (c) await genCfgSave({ ...c, vdotDate: d }); renderHeute(); }
 function shiftWeek(n) { S.week = n ? T.add(S.week, n) : T.monday(S.today); renderPlan(); }
 function openDay(d) {
   const p = rowOn(d);
@@ -1976,6 +2031,7 @@ function renderVerlauf() {
       return `<div class="goal"><div class="gh"><b>${esc(g.title)}</b><span>${left == null ? 'ohne Termin' : left >= 0 ? `noch ${left} Tage` : 'Termin vorbei'}</span></div>
         ${tag ? `<p class="gtag"><i class="tone ${tag[0]}"></i>${tag[1]}</p>` : ''}<p>${esc(i.text)}</p>${i.prog != null ? `<div class="bar"><i style="width:${Math.max(3, Math.min(100, Math.round(i.prog * 100)))}%"></i></div>` : ''}
         ${i.fix ? `<button class="btn" style="margin-top:10px" onclick="applyGoal(${g.id})">${esc(i.fix.label)}</button>` : ''}</div>`; }).join('') : '<div class="empty">Keine aktiven Ziele. Unter „Mehr“ kannst du eines anlegen.</div>'}</div>
+    ${dietCard()}
     <div class="card"><h2>Gewicht <small>bis zu 90 Tage</small></h2><div class="chart" id="chW"></div></div>
     ${bodyCard()}
     <div class="card"><h2>HRV <small>60 Tage</small></h2><div class="chart" id="chH"></div></div>
@@ -2010,6 +2066,21 @@ function bodyCard() {
   const vals = `<div class="vals"><div class="val"><b>${N1(a.fat)}</b><span>Fettmasse kg</span></div><div class="val"><b>${N1(a.lean)}</b><span>Fettfrei kg</span></div><div class="val"><b>${N1(a.muscle)}</b><span>Muskeln kg</span></div><div class="val"><b>${N1(a.water)}</b><span>Wasser %</span></div></div>`;
   const dl = b.ready ? `<p class="sm" style="margin-top:10px">In 14 Tagen (Wochenmedian): Gewicht ${sg(b.delta.w)} kg, Fett ${sg(b.delta.fat)} kg, fettfrei ${sg(b.delta.lean)} kg${b.delta.water != null ? `, Wasser ${sg(b.delta.water)} Punkte` : ''}. ${b.delta.w < -0.3 ? `${Math.round(Math.max(0, Math.min(1, b.delta.fat / b.delta.w)) * 100)} % des Gewichtsverlusts sind Fett.` : ''}</p>` : `<p class="sm mute" style="margin-top:10px">${b.n} ${b.n === 1 ? 'Messung' : 'Messungen'} seit der neuen Waage. Trends und die Muskel-Bremse gibt es ab etwa zwei Wochen mit mindestens drei Messungen pro Woche.</p>`;
   return `<div class="card"><h2>Körper <small>Wochenmedian der Withings-Waage</small></h2>${vals}${dl}${T.leanLoss(b) ? `<p class="sm" style="margin-top:8px"><b>Achtung:</b> Die fettfreie Masse fällt (${sg(b.delta.lean)} kg in 14 Tagen) und die Muskelanzeige bestätigt es. Ab Stufe 0,75 kg pro Woche bremst Takt dann das Tempo. Bei 0,5 kg: Eiweiß halten, Kraft nicht auslassen.</p>` : ''}${note ? `<p class="sm mute" style="margin-top:8px">${esc(note)}</p>` : ''}${b.n >= 4 ? '<div class="chart" id="chF" style="margin-top:10px"></div><div class="chart" id="chL2"></div>' : ''}<p class="sm mute" style="margin-top:8px">Einzelwerte schwanken mit Wasser, Essen und Training. Bewertet wird nur der Wochenmedian, morgens unter gleichen Bedingungen.</p></div>`;
+}
+function dietCard() {
+  const st = (S.pr.diet_start || {}).achieved_date; if (!st || st > S.today) return '';
+  const r = T.dietWeeks(S.ck, S.nlog || [], st, S.today), W = r.weeks; if (!W.length) return '';
+  const sg = (v, d = 1) => v == null ? '–' : (v > 0.049 ? '+' : v < -0.049 ? '−' : '±') + N(Math.abs(v), d), K = v => v == null ? '–' : Math.round(v).toLocaleString('de-DE');
+  const col = v => v == null ? '' : v < -0.049 ? ' style="color:var(--good-t)"' : v > 0.049 ? ' style="color:var(--crit-t)"' : '';
+  const rows = W.slice().reverse().map(w => `<tr><td><b>${w.i}</b><br><small class="mute">${w.from.slice(8)}.${w.from.slice(5, 7)}.${w.running ? ' · läuft' : ''}</small></td><td>${w.w != null ? N(w.w) : '–'}</td><td${col(w.dw)}>${w.i === 1 ? 'Start' : sg(w.dw)}</td><td>${w.def != null ? (w.n < 7 ? '≈' : '') + K(w.def) : '–'}</td><td>${w.def != null ? sg(-w.def / 7700) : '–'}</td></tr>`).join('');
+  const first = W.find(w => w.w != null), now = [...W].reverse().find(w => w.w != null), t = r.tot;
+  let sum = first && now && first !== now ? `<p class="sm" style="margin-top:10px">Seit Start: Ø ${N(first.w)} → ${N(now.w)} kg, <b${col(now.w - first.w)}>${sg(now.w - first.w)} kg</b> in ${T.diff(S.today, st)} Tagen.</p>` : '';
+  if (t) { const ratio = t.exp > 0 ? t.real / t.exp : null;
+    const verdict = ratio == null ? '' : ratio > 1.3 ? 'Die Waage zeigt deutlich mehr Verlust als die Rechnung. Entweder verbrauchst du mehr, als Garmin zeigt, oder du isst weniger als eingetragen. In den ersten Wochen kommt Wasser dazu.' : ratio < 0.7 ? 'Die Waage zeigt weniger Verlust als die Rechnung. Entweder isst du mehr, als eingetragen ist, oder Garmin schätzt den Verbrauch zu hoch.' : 'Rechnung und Waage passen zusammen.';
+    sum += `<p class="sm" style="margin-top:8px">Von ${t.from.slice(8)}.${t.from.slice(5, 7)}. bis ${t.to.slice(8)}.${t.to.slice(5, 7)}.: Waage <b>−${N(t.real)} kg</b>, rechnerisch −${N(t.exp)} kg aus ${K(t.kcal)} kcal Defizit (Ø ${K(t.avg)} pro Woche${t.span > t.weeks ? `, ${t.span - t.weeks} Woche${t.span - t.weeks > 1 ? 'n' : ''} ohne Essens-Einträge hochgerechnet` : ''}). Je 1.000 kcal Defizit zeigt die Waage −${N(t.per1000, 2)} kg (Faustregel: −0,13). ${verdict}</p>`; }
+  return `<div class="card"><h2>Diät-Bilanz <small>je 7 Tage seit ${T.dayY(st)}</small></h2>
+    <table class="tbl"><tr><th>Woche</th><th>Ø kg</th><th>Waage</th><th>Defizit kcal</th><th>rechn. kg</th></tr>${rows}</table>${sum}
+    <p class="sm mute" style="margin-top:8px">Defizit = Garmin-Verbrauch minus gegessene kcal, hochgerechnet auf 7 Tage (≈ bei weniger als 7 Tagen mit Eintrag, ab 3 Tagen). „rechn. kg“ ist das Defizit durch 7.700 kcal je kg Körpergewicht. Tage mit unter 2.000 kcal Verbrauch (Uhr nicht getragen) und heute zählen nicht mit.</p></div>`;
 }
 function drawCharts() {
   const t = S.today, range = n => [...Array(n)].map((_, i) => T.add(t, i - n + 1));
@@ -2119,7 +2190,7 @@ async function saveTest() {
   if (vd < 20 || vd > 85) return toast('Das Ergebnis wirkt unplausibel. Prüfe Strecke und Zeit.');
   const rec = { metric: 'vdot_current', value: vd, unit: 'VDOT', achieved_date: S.today, source: 'Takt', confidence: 'calculated', notes: `Testlauf ${N(km)} km in ${T.mmss(sec)}.` };
   if (!saved(await upsert('personal_records', rec, 'metric'))) return;
-  S.prs = S.prs.filter(p => p.metric !== 'vdot_current').concat(rec); derive(); closeSheet(); renderVerlauf(); toast(`VDOT ${N(vd)}: 5 km in ${T.mmss(T.raceTime(vd, 5))}`);
+  S.prs = S.prs.filter(p => p.metric !== 'vdot_current').concat(rec); S.pr.vdot_current = rec; const adj = await recalPaces(); derive(); closeSheet(); renderVerlauf(); if (!adj) toast(`VDOT ${N(vd)}: 5 km in ${T.mmss(T.raceTime(vd, 5))}`);
 }
 
 /* ================================================================
